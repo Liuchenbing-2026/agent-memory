@@ -44,7 +44,6 @@ from ..types import KVMemoryListResult
 from .memory_list import list_memory_entries
 from .redis_space_cache import RedisSpaceCache, RedisSpaceReader
 
-
 def _decode_scope_segment(segment: str) -> str:
     return "" if segment == "_" else segment
 
@@ -364,17 +363,25 @@ class RedisKVStore(KVStore, ConditionalKV):
         full_prefix = ns + prefix
         pattern = _escape_redis_glob(full_prefix) + "*"
         with wrap_backend(f"redis scan {prefix!r}"):
-            keys = []
+            matched: list[tuple[Any, str]] = []
+            seen: set[str] = set()
             for raw in self.client.scan_iter(match=pattern):
-                key = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-                if key.startswith(full_prefix):
-                    keys.append(raw)
-            values = self.client.mget(keys) if keys else []
+                if isinstance(raw, bytes):
+                    try:
+                        decoded = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                else:
+                    decoded = raw
+                if not decoded.startswith(full_prefix) or decoded in seen:
+                    continue
+                seen.add(decoded)
+                matched.append((raw, decoded))
+            values = self.client.mget([raw for raw, _ in matched]) if matched else []
         out: list[tuple[str, bytes]] = []
-        for raw, value in zip(keys, values):
+        for (_, k), value in zip(matched, values):
             if value is None:  # scan 与 mget 之间过期/删除
                 continue
-            k = raw.decode("utf-8") if isinstance(raw, bytes) else raw
             out.append((k[len(ns):], value))  # 去掉命名空间前缀还原逻辑 key
         return out
 
@@ -404,7 +411,10 @@ class RedisKVStore(KVStore, ConditionalKV):
         seen: set[tuple[str, str, str, str, str]] = set()
         with wrap_backend("redis scopes"):
             for raw in self.client.scan_iter(match="*"):
-                k = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                try:
+                    k = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                except UnicodeDecodeError:
+                    continue  # 共享库可能含有非本存储的二进制键
                 parts = k.split(":", 5)
                 if len(parts) < 6:  # 非本存储写入的键（不足 5 段 scope + key）
                     continue
@@ -412,15 +422,19 @@ class RedisKVStore(KVStore, ConditionalKV):
         # 还原定长五段：``_`` 占位还原为空维度（与 scope_segments 互逆）
         scopes = []
         for segments in seen:
-            scopes.append(
-                Scope(
-                    org=_decode_scope_segment(segments[0]),
-                    space=_decode_scope_segment(segments[1]),
-                    user=_decode_scope_segment(segments[2]),
-                    agent=_decode_scope_segment(segments[3]),
-                    session=_decode_scope_segment(segments[4]),
-                )
+            scope = Scope(
+                org=_decode_scope_segment(segments[0]),
+                space=_decode_scope_segment(segments[1]),
+                user=_decode_scope_segment(segments[2]),
+                agent=_decode_scope_segment(segments[3]),
+                session=_decode_scope_segment(segments[4]),
             )
+            try:
+                if tuple(scope_segments(scope)) != segments:
+                    continue  # 非规范键不能映射到另一个租户的命名空间
+            except ValidationError:
+                continue  # 仅枚举时跳过历史非法段，点读和写入保持严格校验
+            scopes.append(scope)
         return scopes
 
     # -- ConditionalKV（F09 D6）：Lua 保证「比较 + 写入」原子 --------------------- #

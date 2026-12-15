@@ -5,6 +5,7 @@ from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 
+from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment, memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.storage.kv_impl.redis_kv import RedisKVStore
@@ -71,7 +72,7 @@ def test_scan_excludes_foreign_keys_before_mget_and_skips_expired(redis_store, a
         "o:s:u:a:z:other/key", "o:s:u:a:z:pref/expired",
     ]
     wire_keys = [key.encode() if as_bytes else key for key in candidates]
-    client.scan_iter.return_value = wire_keys
+    client.scan_iter.return_value = [*wire_keys, wire_keys[0], b"\xff"]
     client.mget.return_value = [b"value", None]
 
     assert store.scan(Scope(org="o", space="s", user="u", agent="a", session="z"), "pref/") == [
@@ -112,3 +113,16 @@ def test_migration_uses_same_literal_pattern(redis_store, literal, escaped):
     client.scan.assert_called_once_with(
         cursor=0, match=escaped + ":_:_:_:_:/memory/*", count=64,
     )
+
+
+def test_scopes_skips_invalid_legacy_namespaces_without_changing_keys(redis_store):
+    store, client = redis_store
+    client.scan_iter.return_value = [
+        b"team:..:_:_:_:old", b"team:ok:_:_:_:current", b"other:.:_:_:_:old",
+        b"team:a/b:_:_:_:foreign", b"team:\x00:_:_:_:invalid", b"\xff",
+    ]
+    assert store.scopes() == [Scope(org="team", space="ok")]
+    with pytest.raises(ValidationError):
+        store.get(Scope(org="team", space=".."), "old")
+    client.get.assert_not_called()
+    client.delete.assert_not_called()
